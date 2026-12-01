@@ -11,6 +11,7 @@ from app.models.knowledgebase import (
     EntityNode, EntityRelationship,
     FraudRule, InvestigationHistorySnapshot
 )
+from app.models.batch_ingestion import BatchIngestionJob, BatchIngestionItem
 
 __all__ = [
     # Source domain
@@ -40,4 +41,7 @@ __all__ = [
     "EntityRelationship",
     "FraudRule",
     "InvestigationHistorySnapshot",
+    # Batch ingestion tracking
+    "BatchIngestionJob",
+    "BatchIngestionItem",
 ]

@@ -1,8 +1,6 @@
 import os
 import logging
 from typing import List, Dict, Any, Optional
-import chromadb
-from chromadb.config import Settings
 from app.config import Config
 
 logger = logging.getLogger("fraud_agent.rag_service")
@@ -12,14 +10,20 @@ class PolicyRAGService:
 
     _client = None
     _collection = None
+    _import_error: Optional[Exception] = None
 
     @classmethod
     def get_collection(cls):
         """Initializes and returns the ChromaDB collection."""
         if cls._collection is not None:
             return cls._collection
+        if cls._import_error is not None:
+            return None
 
         try:
+            import chromadb
+            from chromadb.config import Settings
+
             os.makedirs(Config.CHROMA_PERSIST_DIRECTORY, exist_ok=True)
             cls._client = chromadb.PersistentClient(
                 path=Config.CHROMA_PERSIST_DIRECTORY,
@@ -31,6 +35,10 @@ class PolicyRAGService:
             )
             logger.info("ChromaDB policy collection initialized successfully.")
             return cls._collection
+        except ImportError as e:
+            cls._import_error = e
+            logger.warning(f"ChromaDB import failed: {e}. Policy RAG marked unavailable.")
+            return None
         except Exception as e:
             logger.warning(f"ChromaDB initialization failed: {e}. Policy RAG marked unavailable.")
             return None

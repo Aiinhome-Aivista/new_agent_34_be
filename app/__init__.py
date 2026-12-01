@@ -78,6 +78,13 @@ def create_app(config_class=Config):
         except Exception as kb_err:
             logging.getLogger("fraud_agent.init").warning(f"Knowledgebase migration note: {kb_err}")
 
+        # Ensure batch ingestion tracking tables exist & recover stale jobs on startup
+        try:
+            from app.models.batch_ingestion import ensure_batch_ingestion_tables
+            ensure_batch_ingestion_tables()
+        except Exception as batch_err:
+            logging.getLogger("fraud_agent.init").warning(f"Batch ingestion migration note: {batch_err}")
+
         try:
             from app.services.ingest_service import AutoTriggerScheduler
             AutoTriggerScheduler.start(app)
