@@ -9,10 +9,12 @@ import threading
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 
+from sqlalchemy import func
 from app.extensions import db
 from app.config import Config
-from app.models.source_domain import MUser, MOrder, MPayment, MChargeback
+from app.models.source_domain import MUser, MOrder, MPayment, MChargeback, MRefund
 from app.models.investigation import Recommendation, CaseEvidence
+from app.models.batch_ingestion import BatchIngestionJob, BatchIngestionItem
 from app.schemas.trigger import TriggerRequest
 from app.services.case_service import CaseService
 from app.agent.graph import execute_case_investigation
@@ -43,13 +45,9 @@ class IngestService:
         return None
 
     @classmethod
-    def parse_and_ingest_stream(cls, file_content: bytes, filename: str, auto_investigate: bool = True):
-        """
-        Generator that parses 3-4 column Excel/CSV file content, resolves users against
-        m_users/m_orders/m_payments/m_chargebacks, auto-provisions missing users,
-        triggers investigations, and yields real-time SSE progress events.
-        """
-        rows = []
+    def parse_file_rows(cls, file_content: bytes, filename: str) -> List[Dict[str, str]]:
+        """Parses Excel (.xlsx/.xls) or CSV (.csv) file bytes into normalized row dicts."""
+        rows: List[Dict[str, str]] = []
         is_excel = filename.lower().endswith(".xlsx") or filename.lower().endswith(".xls")
 
         if is_excel:
@@ -83,6 +81,23 @@ class IngestService:
             except Exception as e:
                 logger.error(f"Failed to parse CSV file: {e}")
                 raise ValueError(f"CSV parsing error: {str(e)}")
+
+        return rows
+
+    @classmethod
+    def parse_and_ingest_stream(
+        cls,
+        file_content: bytes,
+        filename: str,
+        auto_investigate: bool = True,
+        preparsed_rows: Optional[List[Dict[str, str]]] = None,
+    ):
+        """
+        Generator that parses 3-4 column Excel/CSV file content, resolves users against
+        m_users/m_orders/m_payments/m_chargebacks, auto-provisions missing users,
+        triggers investigations, and yields real-time SSE progress events.
+        """
+        rows = preparsed_rows if preparsed_rows is not None else cls.parse_file_rows(file_content, filename)
 
         total_rows = len(rows)
         if total_rows == 0:
@@ -284,39 +299,72 @@ class IngestService:
                     }
                     continue
 
-                # 2. Existing User: Fetch linked data from m_orders, m_payments, m_chargebacks
-                linked_orders = MOrder.query.filter_by(user_id=user.user_id).order_by(MOrder.created_at.desc()).all()
-                linked_payments = MPayment.query.filter_by(user_id=user.user_id).order_by(MPayment.initiated_at.desc()).all()
-                payment_ids = [p.payment_id for p in linked_payments]
-                linked_chargebacks = (
-                    MChargeback.query.filter(MChargeback.payment_id.in_(payment_ids)).all()
-                    if payment_ids else []
+                # 2. Existing User: Fetch linked data IN PARALLEL across all active microservices
+                from app.services.microservice_dispatcher import MicroserviceDispatcher
+
+                snapshot = MicroserviceDispatcher.fetch_domain_snapshot_parallel(
+                    user_id=user.user_id,
+                    case_label=f"Batch User: {user.user_id}",
                 )
+                records_by_service = snapshot.get("records_by_service", {})
+                service_active = snapshot.get("service_active", {})
+
+                linked_orders = records_by_service.get("ORDER_SERVICE", [])
+                linked_payments = records_by_service.get("PAYMENT_SERVICE", [])
+                linked_chargebacks = records_by_service.get("CHARGEBACK_SERVICE", [])
+                linked_refunds = records_by_service.get("REFUND_SERVICE", [])
 
                 orders_count = len(linked_orders)
                 payments_count = len(linked_payments)
                 chargebacks_count = len(linked_chargebacks)
-                target_tx_id = linked_payments[0].payment_id if linked_payments else None
-                target_merch_id = linked_payments[0].merchant_id if linked_payments else None
+                refunds_count = len(linked_refunds)
+                target_tx_id = linked_payments[0].get("payment_id") if linked_payments else None
+                target_merch_id = linked_payments[0].get("merchant_id") if linked_payments else None
                 ingested_count += 1
 
-                # 3. Compute Dynamic Priority based on master domain state & policy signals
+                # 3. Compute Dynamic Priority based on active master domain state & policy signals
+                is_currently_blocked = (user.status == "BLOCKED")
                 is_high_risk = (
+                    is_currently_blocked or
                     user.risk_level == "HIGH" or
                     user.kyc_status in ["REJECTED", "NOT_STARTED"] or
                     chargebacks_count > 0 or
                     (user.risk_score and float(user.risk_score) >= 70.0) or
                     any(term in (raw_reason or "").lower() for term in ["fraud", "suspicious", "stolen", "decline", "emulator", "ring", "chargeback"])
                 )
-                priority = "HIGH" if is_high_risk else "MEDIUM"
+                priority = "CRITICAL" if is_currently_blocked else ("HIGH" if is_high_risk else "MEDIUM")
 
-                # 4. Enrich Trigger Reason with Master Tables Evidence Context
+                # 4. Enrich Trigger Reason with Active Microservices Context
                 base_reason = raw_reason.strip() if raw_reason else "Batch Ingestion User Audit"
+                if is_currently_blocked:
+                    base_reason = f"[REPEAT OFFENDER ALERT] Target user is CURRENTLY BLOCKED due to previous enforcement. | {base_reason}"
+
+                profile_elements = []
+                if service_active.get("ORDER_SERVICE", False):
+                    profile_elements.append(f"{orders_count} orders")
+                else:
+                    profile_elements.append("[orders: bypassed]")
+
+                if service_active.get("PAYMENT_SERVICE", False):
+                    profile_elements.append(f"{payments_count} payments")
+                else:
+                    profile_elements.append("[payments: bypassed]")
+
+                if service_active.get("CHARGEBACK_SERVICE", False):
+                    profile_elements.append(f"{chargebacks_count} disputes")
+                else:
+                    profile_elements.append("[disputes: bypassed]")
+
+                if service_active.get("REFUND_SERVICE", False):
+                    profile_elements.append(f"{refunds_count} refunds")
+                else:
+                    profile_elements.append("[refunds: bypassed]")
+
                 user_display = f"{user.first_name or ''} {user.last_name or ''}".strip() or user.user_id
                 enriched_reason = (
-                    f"{base_reason} | Target: {user.user_id} ({user_display}) | "
+                    f"{base_reason} | Target: {user.user_id} ({user_display}) | Status: {user.status} | "
                     f"KYC: {user.kyc_status} | Risk Level: {user.risk_level} (Score: {user.risk_score or 0}) | "
-                    f"Domain Profile: {orders_count} orders, {payments_count} payments, {chargebacks_count} disputes"
+                    f"Domain Profile: {', '.join(profile_elements)}"
                 )[:495]
 
                 # Pipeline A: Incrementally populate Entity Graph Store for user, orders, and payments
@@ -330,18 +378,18 @@ class IngestService:
                     for o in linked_orders:
                         GraphStoreService.process_order_ingestion({
                             "user_id": user.user_id,
-                            "order_id": o.order_id,
-                            "device_id": getattr(o, "device_id", None),
-                            "ip_address": getattr(o, "ip_address", None),
-                            "merchant_id": getattr(o, "merchant_id", None),
+                            "order_id": o.get("order_id"),
+                            "device_id": o.get("device_id"),
+                            "ip_address": o.get("ip_address"),
+                            "merchant_id": o.get("merchant_id"),
                         })
                     for p in linked_payments:
                         GraphStoreService.process_payment_ingestion({
                             "user_id": user.user_id,
-                            "payment_id": p.payment_id,
-                            "device_id": getattr(p, "device_id", None),
-                            "ip_address": getattr(p, "ip_address", None),
-                            "payment_method": getattr(p, "payment_method", None),
+                            "payment_id": p.get("payment_id"),
+                            "device_id": p.get("device_id"),
+                            "ip_address": p.get("ip_address"),
+                            "payment_method": p.get("payment_method"),
                         })
                 except Exception as graph_hook_err:
                     logger.warning(f"GraphStore ingestion hook note: {graph_hook_err}")
@@ -361,9 +409,38 @@ class IngestService:
                     )
 
                     case, is_dup = CaseService.process_trigger(trigger_req)
-                    if not is_dup:
+                    if is_currently_blocked:
+                        case.status = "ACTION_AUTHORIZED"
+                        case.priority = "CRITICAL"
+                        direct_explanation = (
+                            f"Target user '{user.user_id}' ({user_display}) is currently in BLOCKED status in m_users master table due to previous fraud enforcement. "
+                            f"Repeat activity attempt detected. Action: MAINTAIN HARD BLOCK & REJECT."
+                        )
+                        rec = Recommendation(
+                            id=str(uuid.uuid4()),
+                            case_id=case.id,
+                            assessment="CONFIRMED_FRAUD",
+                            recommendation_type="BLOCK_USER",
+                            explanation=direct_explanation,
+                            confidence_label="HIGH",
+                            human_review_required=True,
+                            model_name="FastPath Gateway Enforcement",
+                            prompt_version="1.0",
+                            policy_version="1.0",
+                            structured_result={
+                                "summary": direct_explanation,
+                                "recommended_action": "BLOCK_USER",
+                                "risk_score": 1.0,
+                                "confidence": 1.0,
+                                "enforcement_note": "Target is already in BLOCKED status"
+                            },
+                            created_at=utc_now()
+                        )
+                        db.session.add(rec)
+                        db.session.commit()
+                    elif not is_dup:
                         try:
-                            execute_case_investigation(case.id)
+                            execute_case_investigation(case.id, prefetched_snapshot=snapshot)
                         except Exception as inv_err:
                             logger.error(f"Error executing case investigation {case.id}: {inv_err}")
 
@@ -450,6 +527,256 @@ class IngestService:
             "ingested": 0,
             "triggered_cases": []
         }
+
+    @classmethod
+    def create_batch_job(
+        cls,
+        filename: str,
+        total_rows: int = 0,
+        auto_investigate: bool = True,
+        source_type: str = "MANUAL_UPLOAD",
+        created_by_user_id: Optional[str] = None,
+        created_by_name: Optional[str] = None,
+    ) -> BatchIngestionJob:
+        """Creates and commits a persistent BatchIngestionJob record."""
+        job = BatchIngestionJob(
+            id=str(uuid.uuid4()),
+            filename=filename,
+            source_type=source_type,
+            status="PENDING",
+            auto_investigate=auto_investigate,
+            total_rows=total_rows,
+            processed_rows=0,
+            ingested_count=0,
+            failed_count=0,
+            progress_percent=5 if total_rows > 0 else 0,
+            status_message=f"Queued {filename} ({total_rows} records) for background ingestion...",
+            created_by_user_id=created_by_user_id,
+            created_by_name=created_by_name,
+            started_at=utc_now(),
+        )
+        db.session.add(job)
+        db.session.commit()
+        return job
+
+    @classmethod
+    def execute_batch_job(
+        cls,
+        job_id: str,
+        file_content: bytes,
+        filename: str,
+        auto_investigate: bool = True,
+        preparsed_rows: Optional[List[Dict[str, str]]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Runs batch ingestion inside the current Flask app context and persists row-by-row progress."""
+        try:
+            for step in cls.parse_and_ingest_stream(
+                file_content,
+                filename,
+                auto_investigate=auto_investigate,
+                preparsed_rows=preparsed_rows,
+            ):
+                event = step.get("event")
+                job = db.session.get(BatchIngestionJob, job_id)
+                if not job:
+                    logger.warning(f"BatchIngestionJob {job_id} no longer exists; stopping job update.")
+                    return None
+
+                if event == "start":
+                    job.status = "PROCESSING"
+                    job.total_rows = step.get("total_rows", job.total_rows)
+                    job.progress_percent = step.get("percent", 5)
+                    job.status_message = step.get("message", job.status_message)
+                    db.session.commit()
+
+                elif event == "row_start":
+                    job.status = "PROCESSING"
+                    job.current_item_id = step.get("item_id")
+                    job.status_message = step.get("message", job.status_message)
+                    db.session.commit()
+
+                elif event == "row_done":
+                    case_summary = step.get("case")
+                    job.status = "PROCESSING"
+                    job.processed_rows = step.get("current", job.processed_rows)
+                    job.total_rows = step.get("total", job.total_rows)
+                    job.ingested_count = (job.ingested_count or 0) + 1
+                    job.progress_percent = step.get("percent", job.progress_percent)
+                    job.current_item_id = step.get("item_id")
+                    job.status_message = step.get("message", job.status_message)
+
+                    item = BatchIngestionItem(
+                        id=str(uuid.uuid4()),
+                        job_id=job.id,
+                        row_number=step.get("current", job.processed_rows),
+                        user_id_input=step.get("user_id") or step.get("item_id"),
+                        email_input=case_summary.get("email") if isinstance(case_summary, dict) else None,
+                        case_id=case_summary.get("case_id") if isinstance(case_summary, dict) else None,
+                        status="SUCCESS",
+                        case_summary_json=case_summary,
+                    )
+                    db.session.add(item)
+                    db.session.commit()
+
+                elif event == "row_error":
+                    job.status = "PROCESSING"
+                    job.processed_rows = step.get("current", job.processed_rows)
+                    job.total_rows = step.get("total", job.total_rows)
+                    job.failed_count = (job.failed_count or 0) + 1
+                    job.progress_percent = step.get("percent", job.progress_percent)
+                    job.current_item_id = step.get("item_id")
+                    job.status_message = step.get("message", job.status_message)
+
+                    item = BatchIngestionItem(
+                        id=str(uuid.uuid4()),
+                        job_id=job.id,
+                        row_number=step.get("current", job.processed_rows),
+                        user_id_input=step.get("item_id"),
+                        status="FAILED",
+                        error_message=(step.get("error") or "Row processing failed")[:495],
+                    )
+                    db.session.add(item)
+                    db.session.commit()
+
+                elif event == "complete":
+                    final_status = "EMPTY" if step.get("status") == "EMPTY" else "COMPLETED"
+                    job.status = final_status
+                    job.total_rows = step.get("total_rows", job.total_rows)
+                    job.processed_rows = step.get("current", job.total_rows)
+                    job.ingested_count = step.get("ingested", job.ingested_count)
+                    job.progress_percent = 100
+                    job.current_item_id = None
+                    job.status_message = step.get("message", "Batch ingestion completed.")
+                    job.completed_at = utc_now()
+                    db.session.commit()
+                    return job.to_dict(include_items=True)
+
+            job = db.session.get(BatchIngestionJob, job_id)
+            return job.to_dict(include_items=True) if job else None
+
+        except Exception as job_err:
+            db.session.rollback()
+            logger.error(f"Batch ingestion job {job_id} failed: {job_err}")
+            job = db.session.get(BatchIngestionJob, job_id)
+            if job:
+                job.status = "FAILED"
+                job.error_message = str(job_err)
+                job.status_message = f"Batch ingestion failed: {str(job_err)}"
+                job.completed_at = utc_now()
+                db.session.commit()
+                return job.to_dict(include_items=True)
+            return None
+
+    @classmethod
+    def start_background_job(
+        cls,
+        app,
+        file_content: bytes,
+        filename: str,
+        auto_investigate: bool = True,
+        created_by_user_id: Optional[str] = None,
+        created_by_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Validates file rows synchronously, persists a BatchIngestionJob record,
+        and launches a detached daemon worker thread so ingestion completes even
+        if the user logs out or closes the browser.
+        """
+        rows = cls.parse_file_rows(file_content, filename)
+        job = cls.create_batch_job(
+            filename=filename,
+            total_rows=len(rows),
+            auto_investigate=auto_investigate,
+            source_type="MANUAL_UPLOAD",
+            created_by_user_id=created_by_user_id,
+            created_by_name=created_by_name,
+        )
+        job_id = job.id
+        job_snapshot = job.to_dict(include_items=True)
+
+        def _worker():
+            with app.app_context():
+                try:
+                    cls.execute_batch_job(
+                        job_id=job_id,
+                        file_content=file_content,
+                        filename=filename,
+                        auto_investigate=auto_investigate,
+                        preparsed_rows=rows,
+                    )
+                finally:
+                    db.session.remove()
+
+        thread = threading.Thread(
+            target=_worker,
+            name=f"batch-ingest-{job_id[:8]}",
+            daemon=True,
+        )
+        thread.start()
+        return job_snapshot
+
+    @classmethod
+    def list_jobs(
+        cls,
+        user_id: Optional[str] = None,
+        source_type: str = "MANUAL_UPLOAD",
+        scope: str = "mine",
+        limit: int = 15,
+    ) -> List[Dict[str, Any]]:
+        """Lists batch ingestion jobs ordered newest-first, respecting user/source scoping."""
+        query = BatchIngestionJob.query
+
+        if source_type and source_type != "ALL":
+            query = query.filter(BatchIngestionJob.source_type == source_type)
+
+        if source_type != "AUTO_POLLER" and scope != "all":
+            if user_id:
+                query = query.filter(BatchIngestionJob.created_by_user_id == user_id)
+            else:
+                return []
+
+        jobs = query.order_by(BatchIngestionJob.created_at.desc()).limit(max(1, min(limit, 50))).all()
+        return [j.to_dict(include_items=False) for j in jobs]
+
+    @classmethod
+    def get_job_details(cls, job_id: str) -> Optional[Dict[str, Any]]:
+        """Returns full job state and hydrated triggered cases."""
+        job = db.session.get(BatchIngestionJob, job_id)
+        if not job:
+            return None
+        return job.to_dict(include_items=True)
+
+    @classmethod
+    def get_active_or_latest_job(
+        cls,
+        user_id: Optional[str] = None,
+        source_type: str = "MANUAL_UPLOAD",
+        scope: str = "mine",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Returns the user's currently active (PENDING/PROCESSING) batch job if any,
+        otherwise falls back to their most recent batch job with full case details.
+        """
+        base_query = BatchIngestionJob.query
+        if source_type and source_type != "ALL":
+            base_query = base_query.filter(BatchIngestionJob.source_type == source_type)
+
+        if source_type != "AUTO_POLLER" and scope != "all":
+            if user_id:
+                base_query = base_query.filter(BatchIngestionJob.created_by_user_id == user_id)
+            else:
+                return None
+
+        active_job = (
+            base_query.filter(BatchIngestionJob.status.in_(["PENDING", "PROCESSING"]))
+            .order_by(BatchIngestionJob.created_at.desc())
+            .first()
+        )
+        if active_job:
+            return active_job.to_dict(include_items=True)
+
+        latest_job = base_query.order_by(BatchIngestionJob.created_at.desc()).first()
+        return latest_job.to_dict(include_items=True) if latest_job else None
 
     @classmethod
     def generate_sample_csv(cls) -> str:
@@ -565,7 +892,22 @@ class AutoTriggerScheduler:
                             try:
                                 with open(fpath, "rb") as f:
                                     content = f.read()
-                                res = IngestService.parse_and_ingest(content, fname, auto_investigate=True)
+                                rows = IngestService.parse_file_rows(content, fname)
+                                job = IngestService.create_batch_job(
+                                    filename=fname,
+                                    total_rows=len(rows),
+                                    auto_investigate=True,
+                                    source_type="AUTO_POLLER",
+                                    created_by_user_id=None,
+                                    created_by_name="Auto-Trigger Poller",
+                                )
+                                res = IngestService.execute_batch_job(
+                                    job_id=job.id,
+                                    file_content=content,
+                                    filename=fname,
+                                    auto_investigate=True,
+                                    preparsed_rows=rows,
+                                ) or {}
                                 cls._total_processed += res.get("ingested", 0)
                                 cls._last_run = utc_now().isoformat()
                                 logger.info(f"Auto-ingested {fname}: {res.get('message')}")
@@ -584,11 +926,23 @@ class AutoTriggerScheduler:
 
     @classmethod
     def get_status(cls) -> Dict[str, Any]:
+        persisted_total = cls._total_processed
+        try:
+            db_sum = (
+                db.session.query(func.coalesce(func.sum(BatchIngestionJob.ingested_count), 0))
+                .filter(BatchIngestionJob.source_type == "AUTO_POLLER")
+                .scalar()
+            )
+            if db_sum is not None:
+                persisted_total = max(int(db_sum), cls._total_processed)
+        except Exception:
+            pass
+
         return {
             "auto_trigger_enabled": Config.AUTO_TRIGGER_ENABLED,
             "poll_interval_seconds": Config.TRIGGER_POLL_INTERVAL_SECONDS,
             "watch_directory": os.path.abspath(Config.EXCEL_INGEST_WATCH_DIR),
             "is_running": cls._running,
             "last_polled_at": cls._last_run,
-            "total_auto_ingested": cls._total_processed
+            "total_auto_ingested": persisted_total
         }

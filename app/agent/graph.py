@@ -76,12 +76,18 @@ def node_collect_evidence(state: InvestigationState) -> Dict[str, Any]:
     Builds a flat evidence_items list consumed by all parallel retrieval nodes.
     """
     logger.info(f"[Node:collect_evidence] case={state['case_id']}")
-    collected_models = EvidenceService.collect_evidence_for_case(
-        case_id=state["case_id"],
-        transaction_id=state.get("transaction_id"),
-        user_id=state.get("user_id"),
-        merchant_id=state.get("merchant_id")
-    )
+    collect_kwargs: Dict[str, Any] = {
+        "case_id": state["case_id"],
+        "transaction_id": state.get("transaction_id"),
+        "user_id": state.get("user_id"),
+        "merchant_id": state.get("merchant_id"),
+    }
+    if state.get("order_id") is not None:
+        collect_kwargs["order_id"] = state.get("order_id")
+    if state.get("prefetched_snapshot") is not None:
+        collect_kwargs["prefetched_snapshot"] = state.get("prefetched_snapshot")
+
+    collected_models = EvidenceService.collect_evidence_for_case(**collect_kwargs)
 
     items = []
     missing = []
@@ -94,8 +100,8 @@ def node_collect_evidence(state: InvestigationState) -> Dict[str, Any]:
             missing.append(f"{item.evidence_type} ({item.source_reference})")
         # Extract user profile for rule engine
         if item.evidence_type == "USER_PROFILE":
-            if item.retrieval_status == "FOUND":
-                user_profile = item_dict.get("content_json") or {}
+            if item.retrieval_status in ("FOUND", "COLLECTED"):
+                user_profile = item_dict.get("normalized_payload") or item_dict.get("content_json") or {}
             else:
                 user_profile = None
 
@@ -107,6 +113,27 @@ def node_collect_evidence(state: InvestigationState) -> Dict[str, Any]:
             device_id = content["device_id"]
             break
 
+    # Check customer verification / evidence portal token lifecycle
+    from app.models.investigation import EvidenceRequestToken
+    evidence_lifecycle = None
+    token = None
+    try:
+        token = EvidenceRequestToken.query.filter_by(case_id=state["case_id"]).order_by(EvidenceRequestToken.created_at.desc()).first()
+        if not token and state.get("user_id"):
+            token = EvidenceRequestToken.query.filter_by(user_id=state["user_id"]).order_by(EvidenceRequestToken.created_at.desc()).first()
+    except Exception as tok_err:
+        logger.warning(f"EvidenceRequestToken query note: {tok_err}")
+
+    if token:
+        evidence_lifecycle = {
+            "token_status": token.status,
+            "requested_documents": token.requested_documents or [],
+            "request_reason": token.request_reason,
+            "requested_by": token.requested_by,
+            "submitted_at": token.submitted_at.isoformat() if token.submitted_at else None,
+            "submission_payload": token.submission_payload or {},
+        }
+
     return {
         "evidence_items": items,
         "missing_evidence": missing,
@@ -114,6 +141,7 @@ def node_collect_evidence(state: InvestigationState) -> Dict[str, Any]:
         # Pass enriched context for downstream parallel nodes
         "_user_profile": user_profile,
         "_device_id": device_id,
+        "evidence_lifecycle": evidence_lifecycle,
     }
 
 
@@ -145,13 +173,23 @@ def node_execute_fraud_rules(state: InvestigationState) -> Dict[str, Any]:
     """
     logger.info(f"[Node:execute_fraud_rules] case={state['case_id']}")
 
-    # Build evidence context dict for rule evaluators
+    # Build evidence context dict for rule evaluators (fall back to evidence_items if _user_profile is unset)
+    evidence_items = state.get("evidence_items", [])
+    user_profile = state.get("_user_profile")
+    if user_profile is None:
+        for item in evidence_items:
+            if item.get("evidence_type") == "USER_PROFILE" and item.get("retrieval_status") in ("FOUND", "COLLECTED"):
+                payload = item.get("normalized_payload") or item.get("content_json") or {}
+                if isinstance(payload, dict) and payload.get("status") != "MISSING":
+                    user_profile = payload
+                    break
+
     evidence_ctx = {
         "user_id": state.get("user_id"),
         "merchant_id": state.get("merchant_id"),
         "device_id": state.get("_device_id"),
-        "user_profile": state.get("_user_profile"),
-        "evidence_items": state.get("evidence_items", []),
+        "user_profile": user_profile,
+        "evidence_items": evidence_items,
     }
 
     rule_results = FraudRuleEngine.evaluate(evidence_ctx)
@@ -241,6 +279,7 @@ def node_reason_llm(state: InvestigationState) -> Dict[str, Any]:
         # Phase 3 additions — grounding inputs
         rule_evaluation_results=state.get("rule_evaluation_results", {}),
         historical_patterns=state.get("historical_patterns", []),
+        evidence_lifecycle=state.get("evidence_lifecycle"),
     )
 
     return {
@@ -287,18 +326,38 @@ def node_validate_grounding(state: InvestigationState) -> Dict[str, Any]:
     )
 
     # Persist recommendation
+    from app.services.microservice_dispatcher import MicroserviceDispatcher
+    svc_status = MicroserviceDispatcher.get_all_connectors_status()
+    active_svcs = [f"{k} [{v['target_table']}]" for k, v in svc_status.items() if v.get("is_active")]
+    bypassed_svcs = [f"{k} [{v['target_table']}]" for k, v in svc_status.items() if not v.get("is_active")]
+
+    dumped = rec_schema.model_dump()
+    dumped["microservices_consulted"] = {
+        "active_sources": active_svcs,
+        "bypassed_sources": bypassed_svcs,
+    }
+
+    explanation_text = rec_schema.explanation
+    if active_svcs or bypassed_svcs:
+        source_summary = (
+            f"\n\n### 🌐 Microservice Data Sources Consulted:\n"
+            f"- **Active Data Sources**: {', '.join(active_svcs) if active_svcs else 'None'}\n"
+            f"- **Bypassed (Disabled by Admin)**: {', '.join(bypassed_svcs) if bypassed_svcs else 'None'}"
+        )
+        explanation_text += source_summary
+
     rec = Recommendation(
         id=str(uuid.uuid4()),
         case_id=state["case_id"],
         assessment=rec_schema.assessment,
         recommendation_type=rec_schema.recommendation,
-        explanation=rec_schema.explanation,
+        explanation=explanation_text[:2000],
         confidence_label=rec_schema.confidence_label,
         human_review_required=rec_schema.human_review_required,
         model_name=rec_schema.model_name,
         prompt_version="2.0",
         policy_version="1.0",
-        structured_result=rec_schema.model_dump()
+        structured_result=dumped
     )
     db.session.add(rec)
     db.session.commit()
@@ -425,7 +484,11 @@ investigation_graph = build_investigation_graph()
 # Public execution helper
 # =============================================================================
 
-def execute_case_investigation(case_id: str) -> Dict[str, Any]:
+def execute_case_investigation(
+    case_id: str,
+    prefetched_snapshot: Dict[str, Any] | None = None,
+    order_id: str | None = None,
+) -> Dict[str, Any]:
     """
     Runs the compiled investigation graph synchronously.
     Can be called directly or dispatched via Celery.
@@ -442,9 +505,11 @@ def execute_case_investigation(case_id: str) -> Dict[str, Any]:
         "transaction_id": case.transaction_id,
         "user_id": case.user_id_ref,
         "merchant_id": case.merchant_id_ref,
+        "order_id": order_id,
         # Evidence
         "evidence_items": [],
         "missing_evidence": [],
+        "prefetched_snapshot": prefetched_snapshot,
         # Knowledgebase intelligence (populated by parallel nodes)
         "graph_analysis": {},
         "rule_evaluation_results": {},
